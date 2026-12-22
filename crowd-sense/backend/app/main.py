@@ -6,6 +6,7 @@ import time
 import sqlite3
 import urllib.request
 from datetime import datetime
+from contextlib import asynccontextmanager, closing
 from pathlib import Path
 from typing import Optional
 
@@ -21,7 +22,17 @@ except ImportError:
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Crowd Sense — TGSRTC Hyderabad Transit Intelligence API")
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    """Initialize database indexes before the API starts serving requests."""
+    init_db_indexes()
+    yield
+
+
+app = FastAPI(
+    title="Crowd Sense — TGSRTC Hyderabad Transit Intelligence API",
+    lifespan=lifespan,
+)
 
 app.add_middleware(
     CORSMiddleware,
@@ -119,19 +130,16 @@ def get_db() -> sqlite3.Connection:
     return conn
 
 
-@app.on_event("startup")
 def init_db_indexes():
     try:
-        conn = get_db()
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_stop_times_stop_id ON stop_times(stop_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_stop_times_trip_id ON stop_times(trip_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_trips_route_id ON trips(route_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_trips_trip_id ON trips(trip_id)")
-        conn.execute("CREATE INDEX IF NOT EXISTS idx_stops_stop_id ON stops(stop_id)")
-        conn.commit()
-        conn.close()
+        with closing(get_db()) as conn, conn:
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_stop_times_stop_id ON stop_times(stop_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_stop_times_trip_id ON stop_times(trip_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_trips_route_id ON trips(route_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_trips_trip_id ON trips(trip_id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_stops_stop_id ON stops(stop_id)")
     except Exception:
-        pass
+        logger.exception("Could not initialize database indexes")
 
 
 # Keep the saved model and its metrics together, matching ml/train_model.py.
