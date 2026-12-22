@@ -14,6 +14,7 @@ import numpy as np
 from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
+from app.native_model import load_native_artifact, native_paths, predict_matrix
 
 try:
     import joblib
@@ -188,34 +189,35 @@ def _model_predictions(model, feature_cols: list[str], items: list[dict],
     feature_rows = [_feature_row(item, day_of_week, hour) for item in items]
     rows = [[row[col] for col in feature_cols] for row in feature_rows]
     matrix = np.asarray(rows, dtype=float)
-    # XGBoost models trained with a DataFrame may require their original names.
-    # Models trained on NumPy arrays can continue to receive NumPy arrays.
-    fitted_names = getattr(model, "feature_names_in_", None)
-    if fitted_names is None and hasattr(model, "get_booster"):
-        fitted_names = model.get_booster().feature_names
-    if fitted_names is not None:
-        if list(fitted_names) != feature_cols:
-            raise ValueError("Saved feature order does not match fitted model")
-        import pandas as pd
-        matrix = pd.DataFrame(matrix, columns=feature_cols)
-    predictions = np.asarray(model.predict(matrix), dtype=float)
-    if predictions.shape != (len(items),) or not np.all(np.isfinite(predictions)):
-        raise ValueError("Model returned invalid predictions")
-    return predictions
+    return predict_matrix(model, matrix, feature_cols)
 
 
 def load_ml_artifacts():
     """Load and smoke-test the existing artifact; report fallback explicitly."""
     metrics = dict(DEFAULT_METRICS)
-    if joblib is None:
-        logger.warning("joblib is not installed; using heuristic fallback")
-        return None, list(LEGACY_FEATURES), metrics
-    if not MODEL_PATH.is_file():
-        logger.warning("Crowd model is missing: %s", MODEL_PATH)
-        return None, list(LEGACY_FEATURES), metrics
+    artifact = None
+    native_path, manifest_path = native_paths(MODEL_PATH)
+    if native_path.exists() or manifest_path.exists():
+        try:
+            artifact = load_native_artifact(MODEL_PATH)
+            logger.info("Verified native XGBoost model: %s", native_path.name)
+        except Exception:
+            logger.exception("Native model validation failed; trying the legacy artifact")
+
+    if artifact is None:
+        if joblib is None:
+            logger.warning("joblib is not installed; using heuristic fallback")
+            return None, list(LEGACY_FEATURES), metrics
+        if not MODEL_PATH.is_file():
+            logger.warning("Crowd model is missing: %s", MODEL_PATH)
+            return None, list(LEGACY_FEATURES), metrics
+        try:
+            artifact = joblib.load(MODEL_PATH)
+        except Exception:
+            logger.exception("Could not load legacy crowd model; using heuristic fallback")
+            return None, list(LEGACY_FEATURES), metrics
 
     try:
-        artifact = joblib.load(MODEL_PATH)
         if not isinstance(artifact, dict):
             raise ValueError("Expected model artifact dictionary")
         model = artifact.get("model")
