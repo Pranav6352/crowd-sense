@@ -67,7 +67,9 @@ class BusLeg(BaseModel):
     is_high_frequency: bool = False
     eta_source: DataFreshness
     current_occupancy: Optional[int] = None
-    predicted_occupancy: Optional[int] = None
+    predicted_occupancy: Optional[int] = None  # Boarding-stop estimate
+    peak_occupancy: Optional[int] = None  # Highest estimate along this leg
+    peak_occupancy_pct: Optional[int] = None
     bus_capacity: int = 60
     occupancy_pct: Optional[int] = None
     crowd_level: CrowdCategory
