@@ -2,7 +2,7 @@ import math
 import sqlite3
 from typing import Callable, Optional, Union
 
-from .crowd_evaluator import evaluate_leg_crowd
+from .crowd_evaluator import BUS_CAPACITY, classify_crowd_category, evaluate_leg_crowd
 from .eta_calculator import compute_leg_timing, seconds_to_clock
 from .journey_models import (
     BusLeg,
@@ -82,28 +82,47 @@ def build_journey_option(
         route_id = rleg["route_id"]
         route_num = rleg["route_number"]
 
-        leg_hour = max(6, min(22, (current_ref_secs % 86400) // 3600))
-        crowd_info = evaluate_leg_crowd(
-            conn=conn,
-            predict_fn=predict_fn,
-            model_loaded=model_loaded,
-            route_id=route_id,
-            board_stop=board_stop,
-            segment_stops=seg_stops,
-            day_of_week=day_of_week,
-            boarding_hour=leg_hour,
-        )
-
-        timing = compute_leg_timing(
+        # Find the estimated departure before scoring crowd; a passenger
+        # searching at 08:55 could actually board during the 09:00 hour.
+        timing_args = dict(
             conn=conn,
             route_id=route_id,
             board_stop_id=board_stop["stop_id"],
             segment_stops=seg_stops,
             ref_seconds=current_ref_secs,
             is_now=is_now and idx == 0 and initial_walk_mins == 0,
-            crowd_level=crowd_info["crowd_level"].value,
             fallback_offset_idx=journey_idx + idx,
         )
+        timing = compute_leg_timing(**timing_args, crowd_level="UNKNOWN")
+
+        def boarding_slot(timing_info: dict) -> tuple[int, int]:
+            seconds = timing_info["departure_secs"]
+            return (day_of_week + seconds // 86400) % 7, (seconds % 86400) // 3600
+
+        def estimate_crowd(slot: tuple[int, int]) -> dict:
+            return evaluate_leg_crowd(
+                conn=conn,
+                predict_fn=predict_fn,
+                model_loaded=model_loaded,
+                route_id=route_id,
+                board_stop=board_stop,
+                segment_stops=seg_stops,
+                day_of_week=slot[0],
+                boarding_hour=slot[1],
+            )
+
+        if timing["within_2_hours"]:
+            slot = boarding_slot(timing)
+            crowd_info = estimate_crowd(slot)
+            # Preserve the existing crowd-related dwell estimate. If the
+            # adjustment crosses an hour boundary, use the final boarding slot.
+            if crowd_info["crowd_level"] in (CrowdCategory.MODERATE, CrowdCategory.HIGH):
+                timing = compute_leg_timing(
+                    **timing_args, crowd_level=crowd_info["crowd_level"].value
+                )
+                final_slot = boarding_slot(timing)
+                if final_slot != slot and timing["within_2_hours"]:
+                    crowd_info = estimate_crowd(final_slot)
 
         # If bus arrives beyond 2 hours, do NOT include in active journey options
         if not timing["within_2_hours"]:
@@ -185,18 +204,19 @@ def build_journey_option(
                 )
             )
 
-        poly_points = [
-            StopPoint(
+        stop_predictions = crowd_info["stop_predictions"]
+        poly_points = []
+        for stop_idx, st in enumerate(seg_stops):
+            point = stop_predictions[stop_idx] if stop_predictions else {}
+            poly_points.append(StopPoint(
                 stop_id=str(st["stop_id"]),
                 stop_name=st["stop_name"],
                 lat=st.get("lat"),
                 lon=st.get("lon"),
-                crowd_level=crowd_info["crowd_level"],
-                predicted_passengers=crowd_info["predicted_occupancy"],
-                occupancy_pct=crowd_info["occupancy_pct"],
-            )
-            for st in seg_stops
-        ]
+                crowd_level=point.get("crowd_level", CrowdCategory.UNKNOWN),
+                predicted_passengers=point.get("predicted_passengers"),
+                occupancy_pct=point.get("occupancy_pct"),
+            ))
 
         leg_obj = BusLeg(
             leg_number=idx + 1,
@@ -223,6 +243,8 @@ def build_journey_option(
             current_occupancy=crowd_info["current_occupancy"],
             predicted_occupancy=crowd_info["predicted_occupancy"],
             occupancy_pct=crowd_info["occupancy_pct"],
+            peak_occupancy=crowd_info["peak_occupancy"],
+            peak_occupancy_pct=crowd_info["peak_occupancy_pct"],
             crowd_level=crowd_info["crowd_level"],
             crowd_label_text=crowd_info["crowd_label_text"],
             crowd_source=crowd_info["crowd_source"],
@@ -249,17 +271,14 @@ def build_journey_option(
     if bus_travel_only_mins > MAX_TRAVEL_MINS:
         return None
 
-    known_occs = [lg.predicted_occupancy for lg in built_legs if lg.predicted_occupancy is not None]
+    # Rank the entire journey by its highest predicted crowd, not only
+    # the first boarding stop of each leg.
+    known_occs = [lg.peak_occupancy for lg in built_legs if lg.peak_occupancy is not None]
     peak_occ = max(known_occs) if known_occs else None
-    peak_pct = round((peak_occ / 60.0) * 100) if peak_occ is not None else None
+    peak_pct = round(peak_occ / BUS_CAPACITY * 100) if peak_occ is not None else None
 
-    if any(lg.crowd_level == CrowdCategory.HIGH for lg in built_legs):
-        overall_crowd = CrowdCategory.HIGH
-    elif any(lg.crowd_level == CrowdCategory.MODERATE for lg in built_legs):
-        overall_crowd = CrowdCategory.MODERATE
-    elif all(lg.crowd_level == CrowdCategory.LOW for lg in built_legs):
-        overall_crowd = CrowdCategory.LOW
-    else:
+    overall_crowd = classify_crowd_category(peak_occ)
+    if overall_crowd == CrowdCategory.LOW and len(known_occs) < len(built_legs):
         overall_crowd = CrowdCategory.UNKNOWN
 
     has_high = overall_crowd == CrowdCategory.HIGH
