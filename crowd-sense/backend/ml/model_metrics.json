@@ -1,0 +1,20 @@
+{
+  "best_model": "XGBoost",
+  "bus_capacity": 60,
+  "training_samples": 36000,
+  "testing_samples": 9000,
+  "models": {
+    "RandomForest": {
+      "MAE": 3.376,
+      "RMSE": 4.2,
+      "R2_Score": 0.6674,
+      "Crowd_Classification_Accuracy": 95.71
+    },
+    "XGBoost": {
+      "MAE": 3.33,
+      "RMSE": 4.132,
+      "R2_Score": 0.6781,
+      "Crowd_Classification_Accuracy": 95.57
+    }
+  }
+}
