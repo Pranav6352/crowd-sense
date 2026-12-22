@@ -1,4 +1,5 @@
 import os
+import logging
 import json
 import math
 import time
@@ -17,6 +18,8 @@ try:
     import joblib
 except ImportError:
     joblib = None
+
+logger = logging.getLogger(__name__)
 
 app = FastAPI(title="Crowd Sense — TGSRTC Hyderabad Transit Intelligence API")
 
@@ -40,14 +43,10 @@ BASE_DIR = Path(__file__).resolve().parent.parent
 BUS_CAPACITY = 60
 
 DEFAULT_METRICS = {
-    "best_model": "XGBoost",
-    "models": {
-        "XGBoost": {
-            "Crowd_Classification_Accuracy": 95.57,
-            "MAE": 3.33,
-            "R2_Score": 0.6781,
-        }
-    },
+    "best_model": "Unavailable",
+    "models": {},
+    "data_source": "synthetic",
+    "is_verified_real_world": False,
 }
 
 
@@ -135,55 +134,123 @@ def init_db_indexes():
         pass
 
 
+# Keep the saved model and its metrics together, matching ml/train_model.py.
+MODEL_PATH = BASE_DIR / "ml" / "crowd_model.joblib"
+METRICS_PATH = BASE_DIR / "ml" / "model_metrics.json"
+LEGACY_FEATURES = [
+    "day_of_week", "hour", "is_weekend", "is_peak_hour",
+    "route_count", "hub_score", "stop_progress",
+]
+SUPPORTED_FEATURES = set(LEGACY_FEATURES) | {
+    "hour_sin", "hour_cos", "day_sin", "day_cos",
+}
+
+
+def _numeric_value(item: dict, key: str, default: float) -> float:
+    """Use defaults for missing/null/non-finite values, not legitimate zeroes."""
+    value = item.get(key)
+    if value is None:
+        return default
+    number = float(value)
+    return number if np.isfinite(number) else default
+
+
+def _feature_row(item: dict, day_of_week: int, hour: int) -> dict:
+    """Build the features understood by the existing numeric model artifact."""
+    # Retain the prototype's existing peak-hour policy until training/inference
+    # are aligned in the next model-training step.
+    return {
+        "route_count": _numeric_value(item, "route_count", 5.0),
+        "hub_score": _numeric_value(item, "hub_score", 0.3),
+        "stop_progress": _numeric_value(item, "stop_progress", 0.5),
+        "day_of_week": day_of_week,
+        "is_weekend": int(day_of_week >= 5),
+        "hour": hour,
+        "is_peak_hour": int(8 <= hour <= 11 or 17 <= hour <= 20),
+        "hour_sin": math.sin(2 * math.pi * hour / 24),
+        "hour_cos": math.cos(2 * math.pi * hour / 24),
+        "day_sin": math.sin(2 * math.pi * day_of_week / 7),
+        "day_cos": math.cos(2 * math.pi * day_of_week / 7),
+    }
+
+
+def _model_predictions(model, feature_cols: list[str], items: list[dict],
+                       day_of_week: int, hour: int) -> np.ndarray:
+    """Make a numeric input matrix in the saved training feature order."""
+    feature_rows = [_feature_row(item, day_of_week, hour) for item in items]
+    rows = [[row[col] for col in feature_cols] for row in feature_rows]
+    matrix = np.asarray(rows, dtype=float)
+    # XGBoost models trained with a DataFrame may require their original names.
+    # Models trained on NumPy arrays can continue to receive NumPy arrays.
+    fitted_names = getattr(model, "feature_names_in_", None)
+    if fitted_names is None and hasattr(model, "get_booster"):
+        fitted_names = model.get_booster().feature_names
+    if fitted_names is not None:
+        if list(fitted_names) != feature_cols:
+            raise ValueError("Saved feature order does not match fitted model")
+        import pandas as pd
+        matrix = pd.DataFrame(matrix, columns=feature_cols)
+    predictions = np.asarray(model.predict(matrix), dtype=float)
+    if predictions.shape != (len(items),) or not np.all(np.isfinite(predictions)):
+        raise ValueError("Model returned invalid predictions")
+    return predictions
+
+
 def load_ml_artifacts():
-    model = None
-    feature_cols = [
-        "day_of_week",
-        "hour",
-        "is_weekend",
-        "is_peak_hour",
-        "route_count",
-        "hub_score",
-        "stop_progress",
-    ]
-    metrics = DEFAULT_METRICS
+    """Load and smoke-test the existing artifact; report fallback explicitly."""
+    metrics = dict(DEFAULT_METRICS)
+    if joblib is None:
+        logger.warning("joblib is not installed; using heuristic fallback")
+        return None, list(LEGACY_FEATURES), metrics
+    if not MODEL_PATH.is_file():
+        logger.warning("Crowd model is missing: %s", MODEL_PATH)
+        return None, list(LEGACY_FEATURES), metrics
 
-    for m_name in ("metrics.json", "model_metrics.json"):
-        for folder in (BASE_DIR / "models", BASE_DIR, BASE_DIR / "app"):
-            m_path = folder / m_name
-            if m_path.exists():
-                try:
-                    loaded_m = json.loads(m_path.read_text(encoding="utf-8"))
-                    if isinstance(loaded_m, dict) and "best_model" in loaded_m:
-                        metrics = loaded_m
-                        break
-                except Exception:
-                    pass
+    try:
+        artifact = joblib.load(MODEL_PATH)
+        if not isinstance(artifact, dict):
+            raise ValueError("Expected model artifact dictionary")
+        model = artifact.get("model")
+        features = artifact.get("features")
+        if not callable(getattr(model, "predict", None)):
+            raise ValueError("Artifact does not contain a predictive model")
+        if not isinstance(features, (list, tuple)) or not features:
+            raise ValueError("Artifact has no feature schema")
+        if not all(isinstance(col, str) for col in features):
+            raise ValueError("Feature names must be strings")
+        feature_cols = list(features)
+        if len(set(feature_cols)) != len(feature_cols):
+            raise ValueError("Feature schema contains duplicate names")
+        unsupported = set(feature_cols) - SUPPORTED_FEATURES
+        if unsupported:
+            raise ValueError(f"Unsupported model features: {sorted(unsupported)}")
+        _model_predictions(
+            model, feature_cols,
+            [{"route_count": 2, "hub_score": 0.2, "stop_progress": 0.2},
+             {"route_count": 20, "hub_score": 0.9, "stop_progress": 0.6}],
+            1, 8,
+        )
+    except Exception:
+        logger.exception("Could not load or validate crowd model; using heuristic fallback")
+        return None, list(LEGACY_FEATURES), metrics
 
-    if joblib is not None:
-        model_files = []
-        for folder in (BASE_DIR / "models", BASE_DIR, BASE_DIR / "app"):
-            if folder.exists():
-                model_files.extend(folder.glob("*.joblib"))
-                model_files.extend(folder.glob("*.pkl"))
-
-        for mf in model_files:
-            try:
-                obj = joblib.load(mf)
-                if isinstance(obj, dict) and "model" in obj:
-                    model = obj["model"]
-                    if isinstance(obj.get("features"), list):
-                        feature_cols = obj["features"]
-                else:
-                    model = obj
-                break
-            except Exception:
-                continue
-
+    if METRICS_PATH.is_file():
+        try:
+            loaded = json.loads(METRICS_PATH.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and "best_model" in loaded:
+                metrics = {
+                    **loaded,
+                    "data_source": "synthetic",
+                    "is_verified_real_world": False,
+                }
+        except (OSError, ValueError):
+            logger.exception("Could not read model metrics")
+    logger.info("Crowd model loaded and validated with %d features", len(feature_cols))
     return model, feature_cols, metrics
 
 
 ML_MODEL, FEATURE_COLS, MODEL_METRICS = load_ml_artifacts()
+PREDICTION_MODE = "ml" if ML_MODEL is not None else "heuristic_fallback"
 
 _feedback_table_ready = False
 _live_gps_table_ready = False
@@ -303,41 +370,27 @@ def get_sibling_stop_ids(conn: sqlite3.Connection, stop_row: dict) -> list[str]:
 
 
 def predict_batch(items: list[dict], day_of_week: int, hour: int) -> list[int]:
+    global PREDICTION_MODE
     if not items:
         return []
 
-    is_weekend = 1 if day_of_week >= 5 else 0
-    is_peak = 1 if (8 <= hour <= 11 or 17 <= hour <= 20) else 0
-
-    rows = []
-    for item in items:
-        rc = float(item.get("route_count") or 5)
-        hs = float(item.get("hub_score") or 0.3)
-        prog = float(item.get("stop_progress") or 0.5)
-        feat_map = {
-            "day_of_week": day_of_week,
-            "hour": hour,
-            "is_weekend": is_weekend,
-            "is_peak_hour": is_peak,
-            "route_count": rc,
-            "hub_score": hs,
-            "stop_progress": prog,
-        }
-        rows.append([feat_map.get(col, 0.0) for col in FEATURE_COLS])
-
     if ML_MODEL is not None:
         try:
-            X = np.array(rows, dtype=float)
-            raw_preds = ML_MODEL.predict(X)
+            raw_preds = _model_predictions(
+                ML_MODEL, FEATURE_COLS, items, day_of_week, hour,
+            )
+            PREDICTION_MODE = "ml"
             return [int(np.clip(round(float(p)), 4, BUS_CAPACITY)) for p in raw_preds]
         except Exception:
-            pass
+            logger.exception("Crowd model prediction failed; using heuristic fallback")
 
+    PREDICTION_MODE = "heuristic_fallback"
+    is_weekend = int(day_of_week >= 5)
     results = []
     for item in items:
-        rc = float(item.get("route_count") or 5)
-        hs = float(item.get("hub_score") or 0.3)
-        prog = float(item.get("stop_progress") or 0.5)
+        rc = _numeric_value(item, "route_count", 5.0)
+        hs = _numeric_value(item, "hub_score", 0.3)
+        prog = _numeric_value(item, "stop_progress", 0.5)
 
         morning_peak = 16.0 * np.exp(-((hour - 9.5) ** 2) / 4.5)
         evening_peak = 18.0 * np.exp(-((hour - 18.5) ** 2) / 5.0)
@@ -457,7 +510,13 @@ def health_check():
         "status": "ok",
         "database": str(DB_PATH.name),
         "model_loaded": ML_MODEL is not None,
-        "model_metrics": MODEL_METRICS,
+        "prediction_mode": PREDICTION_MODE,
+        "feature_count": len(FEATURE_COLS) if ML_MODEL is not None else 0,
+        "model_features": FEATURE_COLS if ML_MODEL is not None else [],
+        "model_metrics": (
+            MODEL_METRICS if PREDICTION_MODE == "ml"
+            else {**DEFAULT_METRICS, "best_model": "Heuristic fallback"}
+        ),
     }
 
 
