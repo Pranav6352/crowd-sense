@@ -1,22 +1,78 @@
+import logging
 import sqlite3
 from datetime import datetime
 from typing import Callable, Optional
+
 import numpy as np
 
 from .journey_models import CrowdCategory, DataFreshness
 
+logger = logging.getLogger(__name__)
 BUS_CAPACITY = 60
 
 
 def classify_crowd_category(passengers: Optional[int]) -> CrowdCategory:
     if passengers is None:
         return CrowdCategory.UNKNOWN
-    pct = (passengers / BUS_CAPACITY) * 100.0
+    pct = passengers / BUS_CAPACITY * 100.0
     if pct >= 75.0:
         return CrowdCategory.HIGH
     if pct >= 45.0:
         return CrowdCategory.MODERATE
     return CrowdCategory.LOW
+
+
+def _unavailable(timestamp: str) -> dict:
+    return {
+        "current_occupancy": None,
+        "predicted_occupancy": None,
+        "occupancy_pct": None,
+        "peak_occupancy": None,
+        "peak_occupancy_pct": None,
+        "crowd_level": CrowdCategory.UNKNOWN,
+        "crowd_label_text": "CROWD DATA UNAVAILABLE",
+        "crowd_source": DataFreshness.UNKNOWN,
+        "prediction_timestamp": timestamp,
+        "confidence": None,
+        "high_crowd_warning": None,
+        "stop_predictions": [],
+    }
+
+
+def _feedback_by_stop(
+    conn: sqlite3.Connection,
+    route_id: str,
+    stop_ids: list[str],
+    day_of_week: int,
+    hour: int,
+) -> dict[str, float]:
+    """Historical reports only affect the same route and physical stop."""
+    ids = list(dict.fromkeys(stop_ids))
+    if not ids:
+        return {}
+    placeholders = ",".join("?" for _ in ids)
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT CAST(stop_id AS TEXT) AS stop_id,
+                   AVG(reported_passengers) AS avg_pax
+            FROM crowd_feedback
+            WHERE route_id = ? AND day_of_week = ? AND hour = ?
+              AND CAST(stop_id AS TEXT) IN ({placeholders})
+            GROUP BY stop_id
+            """,
+            (str(route_id), day_of_week, hour, *ids),
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        # The table may not exist until the first passenger report.
+        if "no such table" not in str(exc).lower():
+            logger.warning("Could not read crowd feedback: %s", exc)
+        return {}
+    feedback = {}
+    for row in rows:
+        if row["avg_pax"] is not None and np.isfinite(row["avg_pax"]):
+            feedback[str(row["stop_id"])] = float(row["avg_pax"])
+    return feedback
 
 
 def evaluate_leg_crowd(
@@ -29,98 +85,76 @@ def evaluate_leg_crowd(
     day_of_week: int,
     boarding_hour: int,
 ) -> dict:
-    """
-    Evaluate current and boarding-time occupancy for a bus leg.
-    Blends ML predictions with live crowdsourced reports when present.
-    Never suppresses HIGH-crowd buses; returns CROWD DATA UNAVAILABLE if inputs are missing.
+    """Predict a leg's boarding and peak crowd from actual trip positions.
+
+    The existing model uses numeric stop features, not route IDs. Different
+    routes can therefore have equal estimates when their features are equal.
+    Historical feedback is not evidence of a live passenger count.
     """
     now_iso = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    if not board_stop:
-        return {
-            "current_occupancy": None,
-            "predicted_occupancy": None,
-            "occupancy_pct": None,
-            "crowd_level": CrowdCategory.UNKNOWN,
-            "crowd_label_text": "CROWD DATA UNAVAILABLE",
-            "crowd_source": DataFreshness.UNKNOWN,
-            "prediction_timestamp": now_iso,
-            "confidence": None,
-            "high_crowd_warning": None,
-        }
-
-    rc = float(board_stop.get("route_count") or 5)
-    hs = float(board_stop.get("hub_score") or 0.3)
+    if not board_stop or not segment_stops:
+        return _unavailable(now_iso)
 
     try:
-        preds = predict_fn(
-            [
-                {"route_count": rc, "hub_score": hs, "stop_progress": 0.32},
-                {"route_count": rc, "hub_score": hs, "stop_progress": 0.42},
-            ],
-            day_of_week,
-            boarding_hour,
-        )
-        curr_base = int(np.clip(preds[0], 4, BUS_CAPACITY))
-        board_base = int(np.clip(preds[1], 4, BUS_CAPACITY))
+        if str(segment_stops[0]["stop_id"]) != str(board_stop["stop_id"]):
+            raise ValueError("Boarding stop does not match the segment start")
+        items = []
+        for stop in segment_stops:
+            progress = float(stop["stop_progress"])
+            if not 0.0 <= progress <= 1.0:
+                raise ValueError("Trip progress must be between zero and one")
+            items.append({
+                "route_count": stop.get("route_count"),
+                "hub_score": stop.get("hub_score"),
+                "stop_progress": progress,
+            })
+
+        # One inference batch for every stop on this exact route segment.
+        predictions = np.asarray(predict_fn(items, day_of_week, boarding_hour), dtype=float)
+        if predictions.shape != (len(items),) or not np.all(np.isfinite(predictions)):
+            raise ValueError("Missing or invalid stop predictions")
     except Exception:
-        return {
-            "current_occupancy": None,
-            "predicted_occupancy": None,
-            "occupancy_pct": None,
-            "crowd_level": CrowdCategory.UNKNOWN,
-            "crowd_label_text": "CROWD DATA UNAVAILABLE",
-            "crowd_source": DataFreshness.UNKNOWN,
-            "prediction_timestamp": now_iso,
-            "confidence": None,
-            "high_crowd_warning": None,
-        }
+        logger.exception("Could not estimate crowd for route %s", route_id)
+        return _unavailable(now_iso)
 
-    fb_count = 0
-    avg_fb_pax = 0.0
-    try:
-        fb = conn.execute(
-            """
-            SELECT COUNT(*) AS cnt, AVG(reported_passengers) AS avg_pax
-            FROM crowd_feedback
-            WHERE route_id = ? AND day_of_week = ? AND hour = ?
-            """,
-            (str(route_id), day_of_week, boarding_hour),
-        ).fetchone()
-        if fb and fb["cnt"]:
-            fb_count = int(fb["cnt"])
-            avg_fb_pax = float(fb["avg_pax"])
-    except Exception:
-        fb_count = 0
+    feedback = _feedback_by_stop(
+        conn, route_id, [str(s["stop_id"]) for s in segment_stops],
+        day_of_week, boarding_hour,
+    )
+    stop_predictions = []
+    for stop, base in zip(segment_stops, predictions):
+        report = feedback.get(str(stop["stop_id"]))
+        estimate = base if report is None else 0.55 * base + 0.45 * report
+        passengers = int(np.clip(round(float(estimate)), 4, BUS_CAPACITY))
+        stop_predictions.append({
+            "predicted_passengers": passengers,
+            "occupancy_pct": round(passengers / BUS_CAPACITY * 100),
+            "crowd_level": classify_crowd_category(passengers),
+        })
 
-    if fb_count > 0:
-        curr_pax = int(np.clip(round(0.55 * curr_base + 0.45 * avg_fb_pax), 4, BUS_CAPACITY))
-        board_pax = int(np.clip(round(0.55 * board_base + 0.45 * avg_fb_pax), 4, BUS_CAPACITY))
-        crowd_source = DataFreshness.LIVE
-        confidence = round(min(0.98, (0.94 if model_loaded else 0.84) + min(0.04, fb_count * 0.01)), 2)
-    else:
-        curr_pax = curr_base
-        board_pax = board_base
-        crowd_source = DataFreshness.ESTIMATED
-        confidence = 0.92 if model_loaded else 0.78
-
-    occ_pct = round((board_pax / BUS_CAPACITY) * 100)
-    category = classify_crowd_category(board_pax)
-
+    board = stop_predictions[0]
+    peak = max(stop_predictions, key=lambda p: p["predicted_passengers"])
     warning_msg = None
-    if category == CrowdCategory.HIGH:
+    if peak["crowd_level"] == CrowdCategory.HIGH:
         warning_msg = (
-            f"High crowd expected ({board_pax}/{BUS_CAPACITY} passengers, {occ_pct}% full) — "
-            "standing room likely, bus remains operational."
+            f"High crowd estimated during this ride "
+            f"({peak['predicted_passengers']}/{BUS_CAPACITY} passengers, "
+            f"{peak['occupancy_pct']}% full). Standing may be necessary."
         )
 
     return {
-        "current_occupancy": curr_pax,
-        "predicted_occupancy": board_pax,
-        "occupancy_pct": occ_pct,
-        "crowd_level": category,
-        "crowd_label_text": f"{category.value} ({board_pax}/{BUS_CAPACITY})",
-        "crowd_source": crowd_source,
+        # No current passenger count is measured, even if the model is loaded.
+        "current_occupancy": None,
+        "predicted_occupancy": board["predicted_passengers"],
+        "occupancy_pct": board["occupancy_pct"],
+        "peak_occupancy": peak["predicted_passengers"],
+        "peak_occupancy_pct": peak["occupancy_pct"],
+        "crowd_level": board["crowd_level"],
+        "crowd_label_text": f"{board['crowd_level'].value} ({board['predicted_passengers']}/{BUS_CAPACITY})",
+        "crowd_source": DataFreshness.ESTIMATED,
         "prediction_timestamp": now_iso,
-        "confidence": confidence,
+        # Neither the synthetic model nor the feedback has calibrated confidence.
+        "confidence": None,
         "high_crowd_warning": warning_msg,
+        "stop_predictions": stop_predictions,
     }
