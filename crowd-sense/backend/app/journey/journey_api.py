@@ -1,6 +1,8 @@
 from datetime import datetime
 from fastapi import APIRouter, HTTPException
 
+from .insight_models import InsightRequest, InsightResponse
+from .smart_insights import attach_insights_context, answer_insight
 from .eta_calculator import parse_clock_to_seconds, seconds_to_clock
 from .interchange_engine import MAX_TRAVEL_MINS, build_journey_option
 from .journey_models import (
@@ -90,7 +92,7 @@ def plan_journey(payload: JourneyPlanRequest):
             "UNKNOWN": sum(1 for o in ranked_options if o.overall_crowd_level.value == "UNKNOWN"),
         }
 
-        return JourneyPlanResponse(
+        response = JourneyPlanResponse(
             source_stop_id=src_primary["stop_id"],
             source_stop_name=src_primary["stop_name"],
             destination_stop_id=dst_primary["stop_id"],
@@ -104,5 +106,12 @@ def plan_journey(payload: JourneyPlanRequest):
             options=ranked_options,
             later_buses=later_buses[:12],
         )
+        attach_insights_context(response)
+        return response
     finally:
         conn.close()
+
+
+@router.post("/insights", response_model=InsightResponse)
+def journey_insights(payload: InsightRequest):
+    return answer_insight(payload)
