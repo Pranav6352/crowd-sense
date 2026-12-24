@@ -6,3 +6,4 @@ joblib
 fastapi
 uvicorn
 pydantic
+openai>=1.76,<3
