@@ -1,6 +1,7 @@
 from enum import Enum
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
+from .insight_models import InsightQuestion
 
 
 class DataFreshness(str, Enum):
@@ -193,3 +194,5 @@ class JourneyPlanResponse(BaseModel):
     comparison_summary: list[ComparisonTile]
     options: list[JourneyOption]
     later_buses: list[LaterBusInfo] = Field(default_factory=list)
+    insight_context_id: Optional[str] = None
+    insight_questions: list[InsightQuestion] = Field(default_factory=list)
