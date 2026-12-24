@@ -30,6 +30,7 @@ import {
   CartesianGrid,
 } from "recharts";
 import JourneyMap from "./components/JourneyMap";
+import SmartInsights from "./components/SmartInsights";
 
 const API_BASE = import.meta.env.VITE_API_BASE || "/api";
 const DAYS = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
@@ -680,13 +681,14 @@ export default function App() {
   };
 
   const handleStartJourneyMode = () => {
-    if (!activeJourney?.legs?.length) return;
+    if (!heroOption?.legs?.length) return;
+    setActiveJourney(heroOption);
     setJourneyModeActive(true);
     setActiveLegIdx(0);
     setDelayOffsetMins(0);
-    const firstLeg = activeJourney.legs[0];
+    const firstLeg = heroOption.legs[0];
     setJourneyAlert(
-      `Leg 1/${activeJourney.legs.length}: Bus ${firstLeg.route_number} from ${getPrimaryBoardStop(activeJourney)} → ${firstLeg.drop_stop_name}`
+      `Leg 1/${heroOption.legs.length}: Bus ${firstLeg.route_number} from ${getPrimaryBoardStop(heroOption)} → ${firstLeg.drop_stop_name}`
     );
     toggleShareLiveGps(firstLeg.route_id, firstLeg.route_number);
   };
@@ -886,7 +888,17 @@ export default function App() {
     if (tab === "journey" && !journeyResponse) handlePlanJourneySubmit(srcQuery, dstQuery);
   };
 
-  const heroOption = activeJourney || sortedJourneyOptions[0] || null;
+  const heroOption = sortedJourneyOptions.find((opt) => opt.journey_id === activeJourney?.journey_id) || sortedJourneyOptions[0] || null;
+  const handleBayFilter = (bay) => {
+    setSelectedBayFilter(bay);
+    if (heroOption && bay !== "ALL" && getPrimaryBoardStop(heroOption) !== bay) {
+      setActiveJourney(null);
+      if (journeyModeActive) stopGpsSharing();
+      setJourneyModeActive(false);
+      setActiveLegIdx(0);
+      setJourneyAlert("");
+    }
+  };
   const heroOcc = heroOption ? getOptionOccupancy(heroOption) : null;
   const dataSourceLabel = metrics?.data_source || "synthetic";
 
@@ -1129,11 +1141,11 @@ export default function App() {
 
               {availableBays.length > 1 && (
                 <div className="flex flex-wrap gap-1.5">
-                  <button type="button" onClick={() => setSelectedBayFilter("ALL")} className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${selectedBayFilter === "ALL" ? "bg-[#5B21B6] text-white" : "bg-[#F3F2F8] text-slate-700"}`}>
+                  <button type="button" onClick={() => handleBayFilter("ALL")} className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${selectedBayFilter === "ALL" ? "bg-[#5B21B6] text-white" : "bg-[#F3F2F8] text-slate-700"}`}>
                     All Stands ({rawJourneyOptions.length})
                   </button>
                   {availableBays.map((bay) => (
-                    <button key={bay} type="button" onClick={() => setSelectedBayFilter(bay)} className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${selectedBayFilter === bay ? "bg-[#5B21B6] text-white" : "bg-[#F3F2F8] text-slate-700"}`}>
+                    <button key={bay} type="button" onClick={() => handleBayFilter(bay)} className={`px-2.5 py-1 rounded-full text-[11px] font-semibold ${selectedBayFilter === bay ? "bg-[#5B21B6] text-white" : "bg-[#F3F2F8] text-slate-700"}`}>
                       {bay}
                     </button>
                   ))}
@@ -1252,6 +1264,18 @@ export default function App() {
                 )}
               </div>
             </section>
+
+            {!loadingJourney && heroOption && journeyResponse?.insight_context_id && journeyResponse?.insight_questions?.length > 0 && (
+              <SmartInsights
+                key={JSON.stringify([journeyResponse.insight_context_id, heroOption.journey_id, selectedBayFilter])}
+                apiBase={API_BASE}
+                contextId={journeyResponse.insight_context_id}
+                questions={journeyResponse.insight_questions}
+                selectedJourneyId={heroOption.journey_id}
+                boardStopName={selectedBayFilter === "ALL" ? null : selectedBayFilter}
+                optionCount={sortedJourneyOptions.length}
+              />
+            )}
 
             {heroOption?.legs?.length > 0 && (
               <section className="rounded-3xl bg-white border border-slate-200/80 p-5 shadow-sm flex flex-col gap-3">

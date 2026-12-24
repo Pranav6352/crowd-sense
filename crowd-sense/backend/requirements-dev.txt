@@ -1,0 +1,6 @@
+# Install from the backend directory: python -m pip install -r requirements-dev.txt
+-r requirements.txt
+pytest
+# Current Starlette TestClient uses httpx2; older releases use httpx.
+httpx2
+httpx

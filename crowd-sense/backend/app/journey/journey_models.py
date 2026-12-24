@@ -1,6 +1,7 @@
 from enum import Enum
 from typing import Literal, Optional
 from pydantic import BaseModel, Field
+from .insight_models import InsightQuestion
 
 
 class DataFreshness(str, Enum):
@@ -67,7 +68,9 @@ class BusLeg(BaseModel):
     is_high_frequency: bool = False
     eta_source: DataFreshness
     current_occupancy: Optional[int] = None
-    predicted_occupancy: Optional[int] = None
+    predicted_occupancy: Optional[int] = None  # Boarding-stop estimate
+    peak_occupancy: Optional[int] = None  # Highest estimate along this leg
+    peak_occupancy_pct: Optional[int] = None
     bus_capacity: int = 60
     occupancy_pct: Optional[int] = None
     crowd_level: CrowdCategory
@@ -191,3 +194,5 @@ class JourneyPlanResponse(BaseModel):
     comparison_summary: list[ComparisonTile]
     options: list[JourneyOption]
     later_buses: list[LaterBusInfo] = Field(default_factory=list)
+    insight_context_id: Optional[str] = None
+    insight_questions: list[InsightQuestion] = Field(default_factory=list)

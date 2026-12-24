@@ -339,8 +339,9 @@ def discover_candidate_paths(
             needed_trips.add(p["trip_id"])
 
     common_tids = set(src_by_trip.keys()) & set(dst_by_trip.keys())
-    direct_candidates: list[tuple[tuple[int, int, int], str, str, str, str, bool]] = []
-    seen_direct_trip_pairs: set[tuple[str, str, str]] = set()
+    best_direct_by_pair: dict[
+        tuple[str, str, str], tuple[tuple[int, int, int], str, str, str, str, bool]
+    ] = {}
     for tid in common_tids:
         for sh in src_by_trip[tid]:
             for dh in dst_by_trip[tid]:
@@ -356,10 +357,15 @@ def discover_candidate_paths(
                 walk_tier = (1 if src_walk >= 35 else 0) + (1 if dst_walk >= 35 else 0)
                 rank = (1 if is_rev else 0, walk_tier, abs(diff))
                 pair_key = (rid, sh["stop_id"], dh["stop_id"])
-                if pair_key not in seen_direct_trip_pairs:
-                    seen_direct_trip_pairs.add(pair_key)
-                    direct_candidates.append((rank, rid, tid, sh["stop_id"], dh["stop_id"], is_rev))
-                    needed_trips.add(tid)
+                candidate = (rank, rid, tid, sh["stop_id"], dh["stop_id"], is_rev)
+                existing = best_direct_by_pair.get(pair_key)
+                # The first hash-set iteration may be a reverse trip. Prefer
+                # the forward scheduled trip, with a stable tie-break by ID.
+                if existing is None or candidate < existing:
+                    best_direct_by_pair[pair_key] = candidate
+
+    direct_candidates = list(best_direct_by_pair.values())
+    needed_trips.update(candidate[2] for candidate in direct_candidates)
 
     trip_stops: dict[str, list[dict]] = {}
     trip_list = list(needed_trips)
@@ -391,10 +397,16 @@ def discover_candidate_paths(
         d_idx = next((idx for idx, s in enumerate(seq_list) if s["stop_id"] == d_sid), None)
         if b_idx is None or d_idx is None or b_idx == d_idx:
             return []
-        if b_idx < d_idx:
-            seg = [dict(x) for x in seq_list[b_idx : d_idx + 1]]
-        else:
-            seg = [dict(x) for x in reversed(seq_list[d_idx : b_idx + 1])]
+        # Calculate progress against the complete representative trip, not
+        # just the passenger's selected segment. Preserve the travel direction.
+        step = 1 if b_idx < d_idx else -1
+        last_idx = len(seq_list) - 1
+        seg = []
+        for i in range(b_idx, d_idx + step, step):
+            stop = dict(seq_list[i])
+            position = i if step == 1 else last_idx - i
+            stop["stop_progress"] = position / last_idx
+            seg.append(stop)
 
         if seg[0]["stop_id"] in src_map:
             seg[0]["walk_from_primary_m"] = src_map[seg[0]["stop_id"]].get("walk_from_primary_m", 0)
