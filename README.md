@@ -13,6 +13,7 @@ The aim is to help commuters make informed trade-offs between travel time, waiti
 | Module | Capabilities |
 | :--- | :--- |
 | **Journey Planner** | Search origin and destination stops, discover direct and transfer journeys, compare travel times and crowd levels, view boarding stops, route maps and trip timelines, and recalculate after a delay. |
+| **Smart Insights** | Four tappable passenger questions using the current trip options and boarding-stand filter; deterministic route-data answers with optional OpenAI tool calling. No free-text chatbot. |
 | **Stops & Live** | Search individual stops and major hubs, view incoming buses and estimated occupancy, receive wait-or-board suggestions, submit crowd reports and view route forecasts. |
 | **Operator Analytics** | Explore model evaluation metrics, busiest stops, hourly demand and geospatial crowd heatmaps. |
 | **Transit integrations** | SQLite-backed GTFS route data, GPS telemetry ingestion and a GTFS-Realtime adapter with a simulated fallback. |
@@ -24,6 +25,8 @@ The aim is to help commuters make informed trade-offs between travel time, waiti
 flowchart TD
     U["React web app"] --> A["FastAPI REST API"]
     A --> J["Journey planning & ranking"]
+    J --> I["Smart Insights: bounded journey facts"]
+    I -. optional .-> L["OpenAI Responses API"]
     A --> C["Crowd prediction"]
     J --> C
     J --> D["SQLite / GTFS"]
@@ -46,6 +49,7 @@ The [Phase 1 development branch](https://github.com/Pranav6352/crowd-sense/tree/
 | Backend | Python, FastAPI, Pydantic, Uvicorn |
 | Data | SQLite, GTFS, GTFS-Realtime adapter |
 | Machine learning | XGBoost, scikit-learn, Pandas, NumPy, Joblib |
+| LLM integration | Optional OpenAI Responses API, strict function calling and structured output validation |
 | Engineering | Git, GitHub, Git LFS, pytest, unittest |
 
 Leaflet, Tailwind and map-related resources are loaded through external services in the current frontend, so internet access may be needed for the complete map and styling experience.
@@ -145,7 +149,26 @@ Open [http://localhost:5173](http://localhost:5173). Vite forwards `/api` reques
 
 Try **Secunderabad → Mehdipatnam**, select a departure time and compare the available journey options.
 
-### 4. Run tests
+### 4. Smart Insights (optional OpenAI integration)
+
+After a successful route search, the Planner shows four context-aware questions: least crowded, earliest destination arrival, board-versus-wait, and why the selected route. Answers compare the returned options only, using predicted **peak** occupancy, estimated boarding and destination arrival times, and the selected boarding stand. They are not live passenger counts. A journey context expires after 10 minutes or a backend restart; search routes again to refresh it.
+
+The feature works without an API key. To opt in to OpenAI-assisted answers, set these variables **in the backend PowerShell terminal**, before starting Uvicorn:
+
+```powershell
+$key = Read-Host "OpenAI API key" -AsSecureString
+$env:OPENAI_API_KEY = [System.Net.NetworkCredential]::new("", $key).Password
+Remove-Variable key
+$env:CROWD_SENSE_INSIGHTS_LLM = "1"
+$env:OPENAI_MODEL = "gpt-5-mini"
+python -m uvicorn app.main:app --reload --host 127.0.0.1 --port 8000
+```
+
+API usage is billed separately from ChatGPT subscriptions. Never commit your API key or put it in frontend environment variables. Keep the paid integration disabled on publicly exposed development tunnels; the prototype does not yet have per-user authentication or spending quotas.
+
+The model calls a read-only `get_journey_facts` function through the Responses API, then selects a supporting detail ID using strict structured output. Python computes and renders all passenger-facing factual claims. Arbitrary model-generated advice is never displayed. Missing keys, invalid tool calls, invalid detail IDs, provider failures and rate limits fall back to deterministic answers. A process-local limit of six AI-assisted interactions (up to two API calls each) per minute and answer caching reduce costs. This is a single-process development implementation, not a production distributed rate limiter.
+
+### 5. Run tests
 
 With the backend environment activated, from `crowd-sense/backend`:
 
@@ -153,7 +176,7 @@ With the backend environment activated, from `crowd-sense/backend`:
 python -m pytest -v --basetemp "$env:TEMP\crowd-sense-pytest-$([guid]::NewGuid())"
 ```
 
-The unique temporary directory also avoids a previously observed Windows pytest cleanup permission issue. Tests cover model loading, feature order and validation, route crowd calculations, transfer feasibility, journey ranking, API responses, database startup and native model migration.
+The unique temporary directory also avoids a previously observed Windows pytest cleanup permission issue. Tests cover model loading, feature order and validation, route crowd calculations, transfer feasibility, journey ranking, API responses, database startup, native model migration and Smart Insights (including mocked tool calls, fallback, context expiry and route scoping).
 
 ### Native XGBoost model migration (Phase 1 branch)
 
@@ -167,7 +190,8 @@ Run the migration only in an isolated environment using the original XGBoost ver
 | :--- | :--- | :--- |
 | GET | `/api/health` | Backend/model readiness and metrics |
 | GET | `/api/stops/search?q=Secunderabad` | Search transit stops |
-| POST | `/api/journey/plan` | Discover and rank journeys |
+| POST | `/api/journey/plan` | Discover and rank journeys; return an insight context ID and suggested questions |
+| POST | `/api/journey/insights` | Answer one fixed question using the server-held journey context |
 | GET | `/api/routes/by-stop/{stop_id}` | Incoming buses and occupancy estimates |
 | GET | `/api/routes/{route_id}/forecast` | Route-level crowd forecast |
 | GET | `/api/routes/{route_id}/live-buses` | Vehicle map data |
@@ -191,7 +215,8 @@ For an external GTFS-Realtime feed, the backend accepts `GTFS_RT_URL`; protobuf 
 - [ ] Complete native-model migration validation and merge the [Phase 1 pull request](https://github.com/Pranav6352/crowd-sense/pull/1).
 - [ ] Align Planner and Stops & Live inference; improve multi-bay origin selection, travel-time calculations and feedback persistence.
 - [ ] Align the newer training and serving pipelines, validate six-tier crowd categories and support verified vehicle-specific capacity.
-- [ ] **Smart Insights:** show 3–4 contextual passenger questions with concise answers grounded in retrieved route, occupancy and wait-time data using LLM tool calling; support a rule-based fallback (no free-text chatbot).
+- [x] **Smart Insights:** implement four clickable journey questions, server-side fact retrieval, rule-based answers and optional OpenAI tool calling on the Phase 1 branch.
+- [ ] Verify Smart Insights in the running Windows frontend and with a real OpenAI API key before release.
 - [ ] Validate predictions against authorized observed transit data; improve authentication, privacy, monitoring and deployment readiness.
 
 ## Author
